@@ -24,6 +24,10 @@ matters when the task is about the terminal setup itself.
   - Standalone executables go in `~/bin`, never `~/.local/bin`.
   - Helper scripts (Python etc.) go in `~/functions/<area>/`.
   - Update the README tables when you add or remove any of these.
+- **Installing software by hand** (anything not from apt, snap, flatpak, brew, npm, pip, pipx or
+  an AppImage with update info): add a check and installer for it to "Other tools" in
+  `~/functions/updates/check_updates.py` (`check_tools`, `TOOLS`, `install`), so `outdated`
+  and `update` keep it current. `outdated` flags anything uncovered under "Not tracked".
 - **Must work on native Linux and WSL.** Shared code goes in `.zshrc` / the topic files.
   - Platform-only code goes in `~/.zsh/conf/linux.zsh` or `wsl.zsh`; check `$IS_WSL` (zsh) or
     `_is_wsl` (packages.zsh).

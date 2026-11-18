@@ -87,7 +87,7 @@ claude() {
 # -----------------------------
 # Functions, per-OS config, aliases
 # -----------------------------
-for _f in ~/.zsh/conf/{core,init,git,nav,packages,utils,vscode,hosts,ssh}.zsh(N); do
+for _f in ~/.zsh/conf/{core,init,git,nav,packages,updates,repos,utils,vscode,hosts,ssh}.zsh(N); do
   source $_f
 done
 unset _f

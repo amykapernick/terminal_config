@@ -1,0 +1,12 @@
+# Copy to ~/.config/updates/projects (per machine, not in git).
+# Your own projects that `outdated` / `update` should keep built and installed.
+# One per line: <folder> <command that rebuilds/installs it, run inside that folder>
+# Projects that commands in ~/.local/bin, GNOME extensions, autostart entries or ~/bin
+# launchers point into are found automatically; `outdated` lists any without a line here.
+#
+# If the folder is a git repo with an upstream, it's pulled first when it's behind.
+# A project counts as changed when any file in it (ignoring .git, node_modules, .venv,
+# dist, build) is newer than its last build.
+
+~/dev/my-gnome-extension  make install
+~/dev/my-tool             npm ci && npm run build

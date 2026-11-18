@@ -44,6 +44,8 @@ Afterwards, copy these from another machine (they're deliberately not in git):
 │   │   ├── init.zsh        new project / clone helpers
 │   │   ├── nav.zsh         jump to project folders
 │   │   ├── packages.zsh    install/update everything (bash-compatible, used by setup script)
+│   │   ├── updates.zsh     `outdated` overview + picker, update reminder and snooze
+│   │   ├── repos.zsh       `repos`: commit/push/pull/tidy your repos, and its reminder
 │   │   ├── utils.zsh       misc utilities
 │   │   ├── vscode.zsh      `code` picks a VS Code profile by folder
 │   │   ├── hosts.zsh       SSH host shortcuts (no secrets)
@@ -166,16 +168,141 @@ command, its usage shows under the prompt.
 | `cleanup` | Prune Docker, apt, npm, pip and brew caches, and empty the rip trash |
 | `sssh <user> <ip> [key]` | One-off SSH with `~/.ssh/<key>` |
 
+### Updates (`updates.zsh`, `packages.zsh`)
+
+`outdated` checks everything at once and explains each update, like npm-check. Updates are
+grouped by type: **Security fixes**, **Ubuntu release**, **Major** (may break things), **Minor**
+(new features), **Patch** (bug fixes), **Update** (no comparable version, e.g. Flatpak builds, shown
+with their commit message), **New commits** (git repos), **Your projects**, **Rebuild** (same
+version, repackaged), **Phased rollout** (apt updates Ubuntu is releasing gradually: apt holds
+them back until this machine's turn, so they aren't in the picker or the reminder count) and **Manual**. Each row has a Nerd Font icon for its source (legend at the
+bottom) and says what the package is. Checking never needs sudo or changes anything.
+
+Everything is found from what's actually installed, so new apps, packages and extensions show up
+on their own. The exceptions are the named tools under "Other tools" and the build command for
+each of your projects.
+
+| Source | Checked with | Installed with |
+|---|---|---|
+| Ubuntu release | `do-release-upgrade -c` (follows `Prompt=` in `/etc/update-manager/release-upgrades`) | `upgrade_ubuntu_release`, by hand only |
+| Ubuntu (apt, including the 1Password, Chrome, Edge, VS Code, Docker, gh, Tailscale, NordVPN, OBS repos) | `apt list --upgradable` (lists refreshed daily by Ubuntu) | `update_ubuntu [pkg...]` |
+| Hand-installed .debs (no apt repo) | GitHub releases, when the package's Homepage is on GitHub (pre-releases if you installed one) | the new `.deb` from the release, `apt install`ed |
+| Snaps (Firefox, Mailspring...) | `snap refresh --list` | `update_snaps [snap...]` |
+| Flatpaks (Slack, Discord, Obsidian, Signal, Steam...) | `flatpak remote-ls --updates`, with each build's commit message | `update_flatpaks [id...]` |
+| AppImages in `~/Applications` | the update information inside each AppImage (its GitHub repo and file pattern) | the new AppImage; `.desktop` entries, `~/.local/bin` links and the ArtCraft launcher's app list are repointed and the old file removed |
+| Firmware | `fwupdmgr get-updates` | `update_firmware` |
+| GNOME extensions from extensions.gnome.org | extensions.gnome.org, for this GNOME Shell version; any it can't check are listed | `update_gnome_extensions`: `gnome-extensions install`, then GNOME's own updater as a backstop. Takes effect at next login |
+| Vicinae store extensions | the Vicinae store's last-updated date | the store download, then vicinae restarts |
+| Homebrew formulae and casks | `brew outdated` (dependencies are marked) | `update_brew [name...]` |
+| npm globals | `npm outdated -g` | `update_npm_global [pkg...]` |
+| pip (user) | `pip3 list --user --outdated` | `update_pip [pkg...]` |
+| pipx apps | PyPI | `pipx upgrade` |
+| Node | latest LTS from fnm | `update_node` |
+| gh extensions | GitHub releases, or the repo's latest commit for script extensions | `gh extension upgrade` |
+| Terminal setup | this repo, oh-my-zsh and the submodules, over https | `update_config`, `update_plugins` |
+| Your projects (see below) | new upstream commits, and files changed since the last build | `git pull` if behind, then the project's build command |
+| Other tools | Claude Code, pay-respects, bun, vicinae, Monaspace fonts, rclone (when installed from rclone.org) | each tool's updater; vicinae's AppImage is unpacked into `/usr/local/lib/vicinae`; the fonts are unzipped into `~/.local/share/fonts/monaspace` |
+
+The installers for .debs, AppImages, extensions, vicinae and projects are
+`check_updates.py install <source> <id...|all>`, which `outdated -u` and `update` call for you.
+
+**Your projects.** Projects in `~/dev`, `~/makerx`, `~/web` or `~/training` that something
+points into (a command in `~/.local/bin`, a GNOME extension, an autostart or menu entry, or a
+`~/bin` launcher) are found automatically. Give each one a build command in
+`~/.config/updates/projects` (per machine, not in git; see `functions/updates/projects.example`).
+`outdated` lists projects without one under Manual, and warns about launchers whose project
+folder is missing.
+
+**Installed by hand?** Anything in `/usr/local/bin`, `~/.local/bin`, `/opt` or
+`~/.local/share/fonts` that no package manager or check covers is listed under "Not tracked".
+Add a check for it to `check_tools` in `functions/updates/check_updates.py` and its name to `TOOLS`.
+
+**Not checked:** Parsec (updates itself), Ubuntu's own `rclone` package (only gets security
+fixes: `install_rclone` switches to the official build), Docker images (your projects' own
+business), and VS Code extensions (VS Code updates those itself).
+
+**While it runs:** the check shows every source as a checklist that ticks off as each one
+finishes. Updating (`update` or `outdated -u`) shows one line per step: a spinner with that step's
+latest output, which turns into ✓ (or ✗ plus the last lines of its log) when it's done. Full output
+goes to `~/.local/state/terminal_config/update-logs/`. Firmware still shows its output, because
+`fwupdmgr` asks before installing. `UPDATE_VERBOSE=1 update` shows everything. With no terminal
+to answer prompts on, apt keeps your existing config files and takes the default answers.
+
+In both pickers (`outdated -u`, `repos -p`) ticked rows show a filled checkbox and unticked rows
+an empty one; Space ticks or unticks, Enter goes.
+
+**Reminder:** the first prompt in a new terminal asks to update when updates haven't run for
+`UPDATE_REMINDER_DAYS` (default 7) and the last check found something. Press `o` for the
+overview and picker, `u` to update everything, `h`/`d`/`w` to snooze for an hour/day/week, or
+anything else for "not now". It's skipped in Claude Code shells and non-interactive shells, and
+only one terminal asks within 10 minutes. A background check runs at most once a day so the
+counts stay current. `UPDATE_REMINDER_OFF=1` turns it off. State lives in
+`~/.local/state/terminal_config/`.
+
+| Function | Does |
+|---|---|
+| `outdated [-u] [-c]` | Overview of every available update and why. `-u`: pick what to install (fzf, same sections, all ticked; Space toggles a row, or a whole section on its heading; Enter installs). `-c`: reuse a check from the last hour |
+| `update` | Everything in the table above except a new Ubuntu release, plus the package lists below. Asks for your password once (and keeps it cached while it runs), summarises failures, then re-checks |
+| `update_snooze [30m\|2h\|1d\|1w\|off]` | Snooze the reminder (default 1 day) |
+| `update_status` | Last update, snooze, and what the last check found |
+
+### Your repos (`repos.zsh`)
+
+`repos` shows what needs doing across your repos, grouped like `outdated`: **Uncommitted**
+changes, commits **To push** (including branches that were never pushed), main/prod **To pull**,
+**Old branches** to delete (no commits for `REPO_STALE_DAYS`, default 30, and everything on them
+pushed, or their remote branch deleted), and repos with **No remote** at all.
+
+`repos -p` lets you tick what to deal with (fzf, everything ticked; Space ticks or unticks a row, or a
+whole section on its heading, and Enter starts; the preview shows the files or commits), then goes through it one repo at a
+time:
+
+| Section | Options |
+|---|---|
+| Uncommitted | commit everything, commit on a new branch, pick changes (`git add -p`), view the diff, open a shell there, skip. If the branch then has commits to push, the push step follows |
+| To push | push (or publish with `-u` if it was never pushed). If it's refused because the remote moved on: `pull --rebase` then push |
+| To pull | fast-forward, or `pull --rebase` (with `--autostash` if you have uncommitted changes) |
+| Old branches | delete it here, delete it here and on the remote, or keep it. Asks again before force-deleting unmerged commits |
+| No remote | create a private GitHub repo and push (`gh repo create`), or open a shell there |
+
+If a rebase stops on conflicts, you can open a shell to fix them or abort back to how it was.
+A repo that's stuck mid-rebase or mid-merge is skipped until it's finished. `q` stops at any point.
+
+**Fetching:** `repos -f` fetches every repo first. A background fetch also runs every
+`REPO_FETCH_HOURS` (default 6) when a terminal opens. Fetching goes over https with your `gh` login,
+never SSH, so 1Password never pops up asking to approve a key; hosts `gh` isn't logged in to are
+skipped. After fetching, **main/prod is fast-forwarded automatically** wherever nobody's working
+on it: it isn't checked out, or it is but has no uncommitted changes and nothing's been touched for
+`REPO_REMINDER_MIN_AGE` hours. Anything else ends up under To pull.
+
+It checks `~` itself and every repo up to 3 levels deep in `~/dev`, `~/makerx`, `~/web` and
+`~/training` (set `REPO_DIRS` to change the list). To skip a repo on this machine, add its path
+relative to `~` (globs allowed) to `~/.config/repos/ignore`.
+
+**Reminder:** the first prompt in a new terminal shows a one-line summary (e.g. `⎇ Repos: 6 with
+uncommitted changes · 4 branches to push · 3 to pull`, plus which repos were pulled automatically),
+at most once every `REPO_REMINDER_HOURS` (default 24) across all terminals. Press `p` to pick and
+go through them, `o` for the overview, `d`/`w` to snooze for a day/week, or anything else for "not
+now". It only asks when there's something to pull, delete or back up, or uncommitted/unpushed work
+untouched for `REPO_REMINDER_MIN_AGE` hours (default 2), so what you're in the middle of doesn't
+nag. It's skipped in Claude Code shells and non-interactive shells. `REPO_REMINDER_OFF=1` turns off
+the reminder and the background fetch. State lives in `~/.local/state/terminal_config/`.
+
+| Function | Does |
+|---|---|
+| `repos [-p] [-f]` | Overview of what needs doing. `-p`: pick and go through them. `-f`: fetch everything first |
+| `repos_snooze [30m\|2h\|1d\|1w\|off]` | Snooze the reminder (default 1 day) |
+
 ### Packages (`packages.zsh`)
 
 | Function | Does |
 |---|---|
-| `update` | Everything: apt, brew, oh-my-zsh + plugins, Node LTS, all package lists |
 | `install_brew` / `install_utilities` / `install_global` / `install_pip` / `install_other` | Install the brew, apt, npm, pip and other tool lists. `install_utilities` adds the WSL extras on WSL |
+| `install_rclone` | rclone from rclone.org, replacing Ubuntu's package (which only gets security fixes) |
 | `install_pay_respects` | pay-respects (the `fuck` command) from GitHub releases, without its AI module |
-| `update_ubuntu` / `upgrade_ubuntu_release` | apt upgrade / move to the next Ubuntu release |
-| `update_node [version]` | Install and switch Node with fnm, then reinstall the global npm tools |
-| `update_plugins` | oh-my-zsh and the plugin submodules |
+| `update_ubuntu [pkg...]` / `upgrade_ubuntu_release` | apt upgrade (everything or the named packages) / move to the next Ubuntu release |
+| `update_node [version]` | Install and switch Node with fnm, then reinstall the global npm tools, carrying over any extra globals |
+| `update_plugins` | oh-my-zsh and the submodules (plugins, git-summary) |
 | `install_eslint` / `install_stylelint` / `update_doppler` | Project and tool installers |
 
 ### SSH (`hosts.zsh`) and WSL-only (`wsl.zsh`)
@@ -196,7 +323,6 @@ command, its usage shows under the prompt.
 | `browser-by-dir/xdg-open` | Sends web links to `$BROWSER`, which `linux.zsh` sets by folder (Chrome in `~/makerx`, Firefox in `~/web`). Only on PATH inside those folders |
 | `open-sunsama-pwa` | Waits for the local Open Sunsama app (`localhost:3002`), then opens its Edge PWA. Started by `~/.config/autostart/open-sunsama.desktop` |
 | `pika-backup-check` | Pika Backup's pre-backup check. Cancels the backup on low battery (≤20%) or a metered connection |
-| `orca-captions` | Launcher for `~/dev/orca-captions` (Orca speech as OBS captions) |
 
 ### `~/functions` (called by functions or run directly)
 
@@ -207,6 +333,9 @@ command, its usage shows under the prompt.
 | `transcribe_video.py` | Video to timestamped transcription |
 | `mealie/import_notion.py` | Migrate recipes from a Notion database into Mealie (`withenv` for the tokens) |
 | `mealie/import_from_media.py` | Recipe photos to Mealie via Azure OpenAI vision |
+| `updates/check_updates.py` | Used by `outdated`, `update` and the update reminder: checks every source, saves the results, installs the sources without a package manager |
+| `repos/check_repos.py` | Used by `repos` and the repo reminder: scans, fetches and fast-forwards your repos, and walks you through committing, pushing, pulling and deleting old branches |
+| `updates/projects.example` | Example for `~/.config/updates/projects` (build commands for your own projects) |
 
 ### App config (`~/.config`)
 
@@ -250,6 +379,10 @@ Where new things go. This applies to people and to AI coding agents.
    `git status` before committing.
 6. **New package to install?** Add it to the right list in `packages.zsh`. Anything only WSL
    needs goes inside the `_is_wsl` block.
+7. **Installed something by hand** (a binary in `/usr/local/bin` or `~/.local/bin`, something in
+   `/opt`, fonts)? Add a version check and installer to "Other tools" in
+   `functions/updates/check_updates.py` (`check_tools`, `TOOLS`) so `outdated` keeps it current.
+   `outdated` lists anything it finds that isn't covered under "Not tracked".
 
 ## TODO
 
