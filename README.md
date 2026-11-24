@@ -189,7 +189,7 @@ each of your projects.
 | Hand-installed .debs (no apt repo) | GitHub releases, when the package's Homepage is on GitHub (pre-releases if you installed one) | the new `.deb` from the release, `apt install`ed |
 | Snaps (Firefox, Mailspring...) | `snap refresh --list` | `update_snaps [snap...]` |
 | Flatpaks (Slack, Discord, Obsidian, Signal, Steam...) | `flatpak remote-ls --updates`, with each build's commit message | `update_flatpaks [id...]` |
-| AppImages in `~/Applications` | the update information inside each AppImage (its GitHub repo and file pattern) | the new AppImage; `.desktop` entries, `~/.local/bin` links and the ArtCraft launcher's app list are repointed and the old file removed |
+| AppImages in `~/Applications` | the update information inside each AppImage (its GitHub repo and file pattern), or for FontBase the publisher's `latest-linux.yml` feed (`APPIMAGE_FEEDS`) | the new AppImage; `.desktop` entries, `~/.local/bin` links and the ArtCraft launcher's app list are repointed and the old file removed |
 | Firmware | `fwupdmgr get-updates` | `update_firmware` |
 | GNOME extensions from extensions.gnome.org | extensions.gnome.org, for this GNOME Shell version; any it can't check are listed | `update_gnome_extensions`: `gnome-extensions install`, then GNOME's own updater as a backstop. Takes effect at next login |
 | Vicinae store extensions | the Vicinae store's last-updated date | the store download, then vicinae restarts |

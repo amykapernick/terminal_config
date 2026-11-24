@@ -559,14 +559,40 @@ def check_debs(meta):
         return [i for i in ex.map(one, local) if i]
 
 
+# AppImages with no update information of their own whose publisher hosts an electron-builder
+# feed (latest-linux.yml) instead: file name prefix -> the folder the feed and AppImage live in
+APPIMAGE_FEEDS = {"FontBase-": "https://releases.fontba.se/linux/"}
+
+
+def check_appimage_feed(f, base):
+    """An AppImage updated from an electron-builder latest-linux.yml feed."""
+    req = urllib.request.Request(base + "latest-linux.yml", headers={"User-Agent": "terminal-config-update-check"})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        feed = r.read().decode()
+    latest = re.search(r"^version:\s*['\"]?([^'\"\s]+)", feed, re.M)
+    path = re.search(r"^path:\s*['\"]?([^'\"\s]+)", feed, re.M)
+    sha = re.search(r"^sha512:\s*['\"]?([^'\"\s]+)", feed, re.M)
+    cur = re.search(r"[-_]v?(\d+(?:\.\d+)+)", f.name)
+    if not (latest and path and cur) or not newer(latest[1], cur[1]):
+        return None
+    i = item(f.name, cur[1], latest[1], name=f.name[:cur.start()], url=base, note=f"feed at {base}")
+    i["download"], i["asset"] = base + path[1], path[1]
+    i["sha512"] = sha[1] if sha else ""
+    return i
+
+
 def check_appimages(meta):
-    """AppImages in ~/Applications, using the update information built into each one."""
+    """AppImages in ~/Applications, using the update information built into each one (or the
+    publisher's electron-builder feed, for those in APPIMAGE_FEEDS)."""
     from fnmatch import fnmatch
     files = sorted((HOME / "Applications").glob("*.AppImage"))
     if not files:
         return None
 
     def one(f):
+        base = next((url for prefix, url in APPIMAGE_FEEDS.items() if f.name.startswith(prefix)), None)
+        if base:
+            return check_appimage_feed(f, base)
         parts = run(str(f), "--appimage-updateinformation", timeout=20).strip().split("|")
         if parts[0] != "gh-releases-zsync" or len(parts) < 5:
             meta.setdefault("unchecked", []).append(f"{f.name} (no update information)")
@@ -1054,6 +1080,15 @@ def install_appimage(i):
     part = new.with_name(new.name + ".part")
     say(f"downloading {new.name}")
     download(i["download"], part)
+    if i.get("sha512"):
+        import base64, hashlib
+        h = hashlib.sha512()
+        with open(part, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+        if base64.b64encode(h.digest()).decode() != i["sha512"]:
+            part.unlink()
+            raise RuntimeError("the download doesn't match the feed's checksum")
     part.chmod(0o755)
     part.replace(new)
     # Point menu entries, autostart entries and command links at the new file
