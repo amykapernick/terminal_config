@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Turns the display off (GNOME on Wayland) without sleeping. Any mouse move or key press turns it back on.
+# Also a Vicinae script command: ~/.local/share/vicinae/scripts/display-off.sh links here.
+# @vicinae.schemaVersion 1
+# @vicinae.title Turn Display Off
+# @vicinae.mode silent
+# @vicinae.icon 🌙
+# @vicinae.keywords ["screen", "monitor", "blank", "dpms"]
+set -euo pipefail
+# Wait so the key release from launching this doesn't wake the screen straight away.
+sleep 1.5
+gdbus call --session --dest org.gnome.Mutter.DisplayConfig \
+	--object-path /org/gnome/Mutter/DisplayConfig \
+	--method org.freedesktop.DBus.Properties.Set \
+	org.gnome.Mutter.DisplayConfig PowerSaveMode "<int32 3>" >/dev/null

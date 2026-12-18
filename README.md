@@ -322,6 +322,7 @@ the reminder and the background fetch. State lives in `~/.local/state/terminal_c
 |---|---|
 | `browser-by-dir/xdg-open` | Sends web links to `$BROWSER`, which `linux.zsh` sets by folder (Chrome in `~/makerx`, Firefox in `~/web`). Only on PATH inside those folders |
 | `open-sunsama-pwa` | Waits for the local Open Sunsama app (`localhost:3002`), then opens its Edge PWA. Started by `~/.config/autostart/open-sunsama.desktop` |
+| `display-off` | Turns the display off without sleeping (GNOME on Wayland). Also the Vicinae "Turn Display Off" command, through a link in `~/.local/share/vicinae/scripts` |
 | `pika-backup-check` | Pika Backup's pre-backup check. Cancels the backup on low battery (≤20%) or a metered connection |
 
 ### `~/functions` (called by functions or run directly)
