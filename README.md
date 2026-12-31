@@ -333,7 +333,9 @@ the reminder and the background fetch. State lives in `~/.local/state/terminal_c
 | `gh-bulk-issues.py` | Create GitHub issues in bulk from a markdown file (example input: `bulk_issues.example.md`) |
 | `transcribe_video.py` | Video to timestamped transcription |
 | `mealie/import_notion.py` | Migrate recipes from a Notion database into Mealie (`withenv` for the tokens) |
-| `mealie/import_from_media.py` | Recipe photos to Mealie via Azure OpenAI vision |
+| `mealie/import_from_media.py` | Recipe photos and videos to Markdown files to check, via Azure OpenAI vision (`withenv` for the keys) |
+| `mealie/upload_recipes.py` | Check those files (`--check` for a report only), then upload them to Mealie (`withenv` for the token) |
+| `mealie/recipe_files.py` | Used by both: reads and writes the recipe files. The format is at the top of the file |
 | `updates/check_updates.py` | Used by `outdated`, `update` and the update reminder: checks every source, saves the results, installs the sources without a package manager |
 | `repos/check_repos.py` | Used by `repos` and the repo reminder: scans, fetches and fast-forwards your repos, and walks you through committing, pushing, pulling and deleting old branches |
 | `updates/projects.example` | Example for `~/.config/updates/projects` (build commands for your own projects) |

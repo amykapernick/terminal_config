@@ -1,25 +1,27 @@
 #!/usr/bin/env python3
 """
-Recipe Photo → Mealie Importer
-================================
-Reads a folder of recipe photos, uses Azure OpenAI's vision API to extract
-recipe(s) from each image, and imports them into Mealie.
+Recipe Photo/Video → Recipe Files
+=================================
+Reads a folder of recipe photos and videos, uses Azure OpenAI's vision API to extract the
+recipe(s) from each one, and saves every recipe as an editable Markdown file with a copy of
+the photo or video frame it came from. Nothing is sent to Mealie: check and edit the files,
+delete any you don't want, then upload them with upload_recipes.py.
 
 Handles multiple recipes per photo automatically.
 
 Requirements:
-    pip install requests
+    pip install requests python-dotenv
+    ffmpeg (for videos)
 
 Setup:
     AZURE_OPENAI_API_KEY    – Azure OpenAI API key (Azure portal → your OpenAI resource → Keys)
     AZURE_OPENAI_ENDPOINT   – Azure OpenAI endpoint e.g. https://my-resource.openai.azure.com
     AZURE_OPENAI_DEPLOYMENT – Name of your GPT-4o deployment e.g. gpt-4o
-    MEALIE_URL              – Base URL of your Mealie instance e.g. http://localhost:9000
-    MEALIE_TOKEN            – Mealie API token (Profile → API Tokens)
 
 Usage:
-    python3 photos_to_mealie.py ~/recipes/photos
-    python3 photos_to_mealie.py ~/recipes/photos --dry-run
+    python3 import_from_media.py ~/recipes/photos                  # saves to ~/recipes/photos/_recipes
+    python3 import_from_media.py ~/recipes/photos --out ~/review   # saves somewhere else
+    python3 import_from_media.py ~/recipes/photos --dry-run        # extract, but save nothing
 """
 
 import argparse
@@ -27,7 +29,6 @@ import os
 import re
 import shutil
 import sys
-import time
 import uuid
 import json
 import base64
@@ -42,6 +43,8 @@ from typing import Optional
 import requests
 from dotenv import load_dotenv
 
+from recipe_files import UNNAMED_PREFIX, read_recipe, recipe_paths, write_recipe
+
 load_dotenv(Path.home() / ".env")
 
 # ── Configuration ──────────────────────────────────────────────────────────────
@@ -50,9 +53,6 @@ AZURE_OPENAI_API_KEY    = os.environ.get("AZURE_OPENAI_API_KEY", "")
 AZURE_OPENAI_ENDPOINT   = os.environ.get("AZURE_OPENAI_ENDPOINT", "").rstrip("/")
 AZURE_OPENAI_DEPLOYMENT = os.environ.get("AZURE_OPENAI_DEPLOYMENT", "gpt-4o")
 AZURE_OPENAI_API_VERSION = "2024-02-01"
-
-MEALIE_URL   = os.environ.get("MEALIE_URL", "http://localhost:9000").rstrip("/")
-MEALIE_TOKEN = os.environ.get("MEALIE_TOKEN", "YOUR_MEALIE_TOKEN")
 
 SUPPORTED_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".gif", ".webp"}
 SUPPORTED_VIDEO_EXTENSIONS = {".mp4", ".mov", ".avi", ".mkv", ".m4v", ".webm"}
@@ -64,6 +64,10 @@ VIDEO_FRAME_INTERVAL = float(os.environ.get("VIDEO_FRAME_INTERVAL", "2"))
 # Videos longer than this (seconds) are split into chunks before processing.
 VIDEO_SPLIT_THRESHOLD = float(os.environ.get("VIDEO_SPLIT_THRESHOLD", "300"))  # 5 minutes
 
+# A video's filename is only used as a tag if it's in one of the standard tag formats,
+# e.g. "Book: Jamie's 30 Minute Meals.mp4" or "Family: Nan.mp4"
+STANDARD_TAG = re.compile(r"(Book|Family): \S.*")
+
 # Max number of files to process per run. 0 = process all.
 PROCESS_LIMIT = 0
 
@@ -73,142 +77,6 @@ logging.basicConfig(
     datefmt="%H:%M:%S",
 )
 log = logging.getLogger(__name__)
-
-# ── Mealie API ─────────────────────────────────────────────────────────────────
-
-MEALIE_HEADERS = {
-    "Authorization": f"Bearer {MEALIE_TOKEN}",
-    "Content-Type": "application/json",
-}
-
-
-def mealie_get_tags() -> dict[str, dict]:
-    resp = requests.get(f"{MEALIE_URL}/api/organizers/tags?perPage=500",
-                        headers=MEALIE_HEADERS, timeout=15)
-    resp.raise_for_status()
-    return {
-        t["name"].lower(): {"id": t["id"], "slug": t["slug"], "name": t["name"]}
-        for t in resp.json().get("items", [])
-    }
-
-
-def mealie_create_tag(name: str) -> Optional[dict]:
-    resp = requests.post(f"{MEALIE_URL}/api/organizers/tags",
-                         headers=MEALIE_HEADERS,
-                         json={"name": name}, timeout=15)
-    if resp.status_code in (200, 201):
-        t = resp.json()
-        return {"id": t["id"], "slug": t["slug"], "name": t["name"]}
-    # Mealie can return 409 or 500 when a tag already exists — search for it
-    search = requests.get(f"{MEALIE_URL}/api/organizers/tags",
-                          headers=MEALIE_HEADERS,
-                          params={"search": name, "perPage": 10}, timeout=15)
-    if search.status_code == 200:
-        for t in search.json().get("items", []):
-            if t["name"].lower() == name.lower():
-                log.info("  Found existing tag: %s", name)
-                return {"id": t["id"], "slug": t["slug"], "name": t["name"]}
-    log.warning("Could not create tag '%s': %s", name, resp.text)
-    return None
-
-
-def mealie_ensure_tags(names: list[str], cache: dict) -> list[dict]:
-    result = []
-    for name in names:
-        key = name.strip().lower()
-        if not key:
-            continue
-        tag_info = cache.get(key)
-        if not tag_info:
-            log.info("  Creating new tag: %s", name.strip())
-            tag_info = mealie_create_tag(name.strip())
-            if tag_info:
-                cache[key] = tag_info
-        if tag_info:
-            result.append(tag_info)
-    return result
-
-
-def mealie_create_recipe(name: str) -> tuple[Optional[str], bool]:
-    """Returns (slug, is_duplicate). slug is None on failure."""
-    for attempt in range(2):
-        try:
-            resp = requests.post(f"{MEALIE_URL}/api/recipes",
-                                 headers=MEALIE_HEADERS,
-                                 json={"name": name}, timeout=30)
-            break
-        except requests.exceptions.RequestException as e:
-            if attempt == 0:
-                log.warning("Network error creating recipe '%s': %s — retrying in 60s", name, e)
-                time.sleep(60)
-            else:
-                log.error("Network error creating recipe '%s': %s", name, e)
-                return None, False
-    if resp.status_code in (200, 201):
-        slug = resp.json()
-        return (slug if isinstance(slug, str) else slug.get("slug")), False
-    if resp.status_code == 409:
-        log.info("  Recipe '%s' already exists in Mealie, skipping.", name)
-        return None, True
-    log.error("Failed to create recipe '%s': %s %s", name, resp.status_code, resp.text)
-    return None, False
-
-
-def mealie_delete_recipe(slug: str) -> None:
-    resp = requests.delete(f"{MEALIE_URL}/api/recipes/{slug}",
-                           headers=MEALIE_HEADERS, timeout=15)
-    if resp.status_code not in (200, 204):
-        log.warning("  Could not delete empty recipe shell '%s': %s", slug, resp.status_code)
-
-
-def mealie_update_recipe(slug: str, payload: dict) -> tuple[bool, bool]:
-    """Returns (success, is_duplicate)."""
-    for attempt in range(2):
-        try:
-            resp = requests.patch(f"{MEALIE_URL}/api/recipes/{slug}",
-                                  headers=MEALIE_HEADERS,
-                                  json=payload, timeout=30)
-            break
-        except requests.exceptions.RequestException as e:
-            if attempt == 0:
-                log.warning("Network error updating recipe '%s': %s — retrying in 60s", slug, e)
-                time.sleep(60)
-            else:
-                log.error("Network error updating recipe '%s': %s", slug, e)
-                return False, False
-    if resp.status_code in (200, 201):
-        return True, False
-    if resp.status_code == 400:
-        try:
-            detail = resp.json().get("detail", {})
-            msg = detail.get("message", "") if isinstance(detail, dict) else str(detail)
-            if "already exists" in msg.lower():
-                return False, True
-        except Exception:
-            pass
-    log.error("Failed to update '%s': %s %s", slug, resp.status_code, resp.text)
-    return False, False
-
-
-def mealie_upload_image(recipe_slug: str, image_path: Path) -> bool:
-    content_type = mimetypes.guess_type(str(image_path))[0] or "image/jpeg"
-    upload_headers = {"Authorization": f"Bearer {MEALIE_TOKEN}"}
-    try:
-        with open(image_path, "rb") as f:
-            resp = requests.put(
-                f"{MEALIE_URL}/api/recipes/{recipe_slug}/image",
-                headers=upload_headers,
-                files={"image": (image_path.name, f, content_type)},
-                timeout=30,
-            )
-        if resp.status_code in (200, 201):
-            log.info("  ✓ Image uploaded.")
-            return True
-        log.warning("  Image upload failed: %s %s", resp.status_code, resp.text)
-    except Exception as e:
-        log.warning("  Image upload error: %s", e)
-    return False
-
 
 # ── Video frame extraction ─────────────────────────────────────────────────────
 
@@ -415,95 +283,24 @@ def extract_recipes_from_image(image_path: Path) -> Optional[list[dict]]:
     return []
 
 
-# ── Payload builder ────────────────────────────────────────────────────────────
-
-def build_mealie_payload(recipe: dict, tag_objects: list) -> dict:
-    recipe_instructions = [
-        {"id": str(uuid.uuid4()), "title": "", "text": step, "ingredientReferences": []}
-        for step in recipe.get("steps", [])
-    ]
-
-    recipe_ingredients = [
-        {
-            "note": ing,
-            "unit": None,
-            "food": None,
-            "disableAmount": True,
-            "quantity": 0,
-            "originalText": ing,
-            "referenceId": "",
-        }
-        for ing in recipe.get("ingredients", [])
-    ]
-
-    notes = []
-    if recipe.get("notes"):
-        notes.append({"title": "", "text": recipe["notes"]})
-
-    total_time = None
-    try:
-        hours = float(recipe.get("time_hours") or 0)
-        if hours:
-            total_time = int(hours * 60)
-    except (ValueError, TypeError):
-        pass
-
-    serves = None
-    try:
-        s = recipe.get("serves")
-        if s is not None:
-            serves = int(s)
-    except (ValueError, TypeError):
-        pass
-
-    return {
-        "name": recipe["name"],
-        "description": "",
-        "recipeYield": str(serves) if serves else "",
-        "recipeServings": serves,
-        "totalTime": total_time,
-        "recipeCategory": [],
-        "tags": tag_objects,
-        "tools": [],
-        "recipeIngredient": recipe_ingredients,
-        "recipeInstructions": recipe_instructions,
-        "notes": notes,
-        "extras": {},
-        "settings": {
-            "public": True,
-            "showNutrition": False,
-            "showAssets": False,
-            "landscapeView": False,
-            "disableComments": False,
-            "disableAmount": True,
-            "locked": False,
-        },
-    }
-
-
 # ── Main ───────────────────────────────────────────────────────────────────────
 
-def process_frames(frames: list[Path], source_tag: str,
-                   tag_cache: dict, imported_names: set, dry_run: bool = False,
-                   extra_tags: list[str] | None = None,
-                   nameless_dir: Path | None = None,
-                   failed_dir: Path | None = None) -> tuple[int, int, int, int]:
+def process_frames(frames: list[Path], source: str, source_tag: str, out_dir: Path,
+                   saved_names: set, dry_run: bool = False,
+                   extra_tags: list[str] | None = None) -> tuple[int, int]:
     """
-    Process a list of image frames, extract recipes from each, and import to Mealie.
-    imported_names is a shared set to deduplicate recipes across frames of the same video.
-    Returns (imported, skipped, blocked, duplicate).
+    Extract the recipes from a list of image frames and save each one as a file in out_dir.
+    saved_names holds the names already saved from this source, so a recipe that shows on
+    several frames of a video is only saved once.
+    Returns (saved, blocked).
     """
-    total_imported   = 0
-    total_skipped    = 0
-    total_blocked    = 0
-    total_duplicate  = 0
+    total_saved   = 0
+    total_blocked = 0
 
     for frame in frames:
         recipes = extract_recipes_from_image(frame)
         if recipes is None:
             total_blocked += 1
-            continue
-        if not recipes:
             continue
 
         recipes = [r for r in recipes if isinstance(r, dict)]
@@ -513,87 +310,46 @@ def process_frames(frames: list[Path], source_tag: str,
         log.info("  Found %d recipe(s) in frame %s.", len(recipes), frame.name)
 
         for recipe in recipes:
-            if "tags" not in recipe or not isinstance(recipe["tags"], list):
-                recipe["tags"] = []
+            for field in ("tags", "ingredients", "steps"):
+                if not isinstance(recipe.get(field), list):
+                    recipe[field] = []
             for tag in [source_tag] + (extra_tags or []):
                 if tag not in recipe["tags"]:
                     recipe["tags"].append(tag)
 
-            if not recipe.get("ingredients"):
-                if "no-ingredients" not in recipe["tags"]:
-                    recipe["tags"].append("no-ingredients")
-            if not recipe.get("steps"):
-                if "no-steps" not in recipe["tags"]:
-                    recipe["tags"].append("no-steps")
-
-            name = (recipe.get("name") or "").strip()
+            name = " ".join(str(recipe.get("name") or "").split())
             if not name:
-                name = f"UNNAMED RECIPE {uuid.uuid4().hex[:6].upper()}"
-                log.warning("  Recipe with no name, importing as '%s'.", name)
-                recipe["tags"].append("needs-name")
-                if nameless_dir and not dry_run:
-                    nameless_dir.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(frame, nameless_dir / frame.name)
+                name = f"{UNNAMED_PREFIX} {uuid.uuid4().hex[:6].upper()}"
+                log.warning("  Recipe with no name, saving as '%s'.", name)
+            recipe["name"] = name
 
-            # Deduplicate across frames (same recipe may appear on multiple frames)
-            name_key = name.lower().strip()
-            if name_key in imported_names:
+            if name.lower() in saved_names:
                 log.info("  Skipping duplicate: %s", name)
                 continue
-
-            log.info("  Importing: %s", name)
-            imported_names.add(name_key)
+            saved_names.add(name.lower())
 
             if dry_run:
                 log.info("  [DRY RUN] '%s' — %d ingredients, %d steps, tags=%s",
-                         name,
-                         len(recipe.get("ingredients", [])),
-                         len(recipe.get("steps", [])),
-                         recipe.get("tags", []))
-                total_imported += 1
-                continue
-
-            tag_objects = mealie_ensure_tags(recipe.get("tags", []), tag_cache)
-            payload     = build_mealie_payload(recipe, tag_objects)
-
-            slug, is_duplicate = mealie_create_recipe(name)
-            if not slug:
-                if is_duplicate:
-                    total_duplicate += 1
-                else:
-                    total_skipped += 1
-                    if failed_dir and not dry_run:
-                        failed_dir.mkdir(parents=True, exist_ok=True)
-                        shutil.copy2(frame, failed_dir / frame.name)
-                continue
-
-            success, update_is_duplicate = mealie_update_recipe(slug, payload)
-            if success:
-                log.info("  ✓ Imported: %s", name)
-                total_imported += 1
-            elif update_is_duplicate:
-                log.info("  Recipe '%s' already exists, removing empty shell.", name)
-                mealie_delete_recipe(slug)
-                total_duplicate += 1
+                         name, len(recipe["ingredients"]), len(recipe["steps"]), recipe["tags"])
             else:
-                total_skipped += 1
-                if failed_dir and not dry_run:
-                    failed_dir.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(frame, failed_dir / frame.name)
+                path = write_recipe(out_dir, recipe, source, frame)
+                log.info("  ✓ Saved: %s", path.relative_to(out_dir))
+            total_saved += 1
 
-    return total_imported, total_skipped, total_blocked, total_duplicate
+    return total_saved, total_blocked
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Import recipes from photos/videos into Mealie.")
+    parser = argparse.ArgumentParser(description="Extract recipes from photos/videos into files to check.")
     parser.add_argument("photos_dir", help="Path to folder containing recipe photos/videos")
     parser.add_argument("--dry-run", action="store_true",
-                        help="Extract recipes but do not send them to Mealie")
+                        help="Extract recipes but do not save them")
+    parser.add_argument("--out", help="Folder for the recipe files (default: <photos_dir>/_recipes)")
     args = parser.parse_args()
 
     dry_run = args.dry_run
 
-    log.info("=== Recipe Photo/Video → Mealie Importer ===")
+    log.info("=== Recipe Photo/Video → Recipe Files ===")
 
     photos_dir = Path(args.photos_dir).expanduser()
     if not photos_dir.exists():
@@ -603,22 +359,44 @@ def main():
     processed_dir       = photos_dir / "_processed"
     no_recipe_dir       = photos_dir / "_none"
     content_filter_dir  = photos_dir / "_content_filter"
-    duplicate_dir       = photos_dir / "_duplicate"
-    nameless_dir        = photos_dir / "_nameless"
+    out_dir = Path(args.out).expanduser() if args.out else photos_dir / "_recipes"
 
-    _output_dirs = {"_processed", "_none", "_content_filter", "_duplicate", "_nameless"}
+    # _duplicate and _nameless are from older versions of this script
+    _output_dirs = {"_processed", "_none", "_content_filter", "_duplicate", "_nameless", "_recipes"}
 
     all_files = sorted([
         p for p in photos_dir.rglob("*")
         if p.is_file()
         and p.suffix.lower() in SUPPORTED_EXTENSIONS
         and not any(part in _output_dirs for part in p.parts)
+        and out_dir.resolve() not in p.resolve().parents
     ])
 
     def subfolder_tag(p: Path) -> str | None:
         """Return the immediate subfolder name if the file is not directly in photos_dir."""
         rel = p.relative_to(photos_dir)
         return rel.parts[0] if len(rel.parts) > 1 else None
+
+    def split_from(p: Path) -> str | None:
+        """Return the original video's name if the file is a chunk made by split_video."""
+        folder = p.parent
+        if not p.stem.isdigit() or folder == photos_dir:
+            return None
+        rel = folder.relative_to(photos_dir)
+        for original in (folder, processed_dir / rel):
+            if any(original.with_name(folder.name + ext).exists()
+                   for e in SUPPORTED_VIDEO_EXTENSIONS for ext in (e, e.upper())):
+                return folder.name
+        return None
+
+    def video_tags(p: Path) -> list[str]:
+        """Return the folder's tag, plus the video's name if it's in a standard tag format."""
+        folder, original = subfolder_tag(p), split_from(p)
+        if original and p.parent.parent == photos_dir:
+            folder = None   # the folder is only there because the video was split
+        name = original or p.stem
+        tags = [folder, name if STANDARD_TAG.fullmatch(name) else None]
+        return list(dict.fromkeys(t for t in tags if t))
 
     def move_file(p: Path, dest_root: Path) -> None:
         if dry_run:
@@ -650,15 +428,16 @@ def main():
         sys.exit(1)
 
     if dry_run:
-        log.info("DRY RUN mode – recipes will be extracted but NOT sent to Mealie.")
+        log.info("DRY RUN mode – recipes will be extracted but NOT saved.")
 
-    tag_cache: dict[str, dict] = {}
-    if not dry_run:
-        log.info("Loading existing Mealie tags …")
-        tag_cache = mealie_get_tags()
+    # Recipes saved by an earlier run that stopped partway through a file
+    saved_by_source: dict[str, set] = {}
+    if out_dir.exists():
+        for path in recipe_paths(out_dir, include_uploaded=True):
+            saved = read_recipe(path)
+            saved_by_source.setdefault(saved["source"], set()).add(saved["name"].lower())
 
-    total_imported = 0
-    total_skipped  = 0
+    total_saved = 0
 
     # ── Pre-split long videos ───────────────────────────────────────────────
     expanded_video_files = []
@@ -683,59 +462,53 @@ def main():
     for image_path in image_files:
         log.info("─── Processing image: %s", image_path.name)
         folder_tag = subfolder_tag(image_path)
-        imported, skipped, blocked, duplicate = process_frames(
+        source = image_path.relative_to(photos_dir).as_posix()
+        already_saved = saved_by_source.get(source, set())
+        resumed = bool(already_saved)
+        saved, blocked = process_frames(
             frames=[image_path],
+            source=source,
             source_tag="from_image",
-            tag_cache=tag_cache,
-            imported_names=set(),
+            out_dir=out_dir,
+            saved_names=already_saved,
             dry_run=dry_run,
             extra_tags=[folder_tag] if folder_tag else [],
-            nameless_dir=nameless_dir,
-            failed_dir=no_recipe_dir,
         )
-        total_imported += imported
-        total_skipped  += skipped
-        if imported > 0:
+        total_saved += saved
+        if saved > 0 or resumed:
             move_file(image_path, processed_dir)
         elif blocked > 0:
             move_file(image_path, content_filter_dir)
-        elif duplicate > 0:
-            move_file(image_path, duplicate_dir)
         else:
             move_file(image_path, no_recipe_dir)
 
     # ── Process videos ──────────────────────────────────────────────────────
     for video_path in video_files:
         log.info("─── Processing video: %s", video_path.name)
-        folder_tag = subfolder_tag(video_path)
         with tempfile.TemporaryDirectory() as tmpdir:
             frames = extract_frames(video_path, Path(tmpdir), VIDEO_FRAME_INTERVAL)
             if not frames:
                 log.warning("  No frames extracted from %s, skipping.", video_path.name)
-                total_skipped += 1
                 move_file(video_path, no_recipe_dir)
                 continue
-            video_tag = video_path.stem if not video_path.stem.isdigit() else None
-            video_extra_tags = [t for t in [folder_tag, video_tag] if t]
-            imported, skipped, blocked, duplicate = process_frames(
+            source = video_path.relative_to(photos_dir).as_posix()
+            already_saved = saved_by_source.get(source, set())
+            resumed = bool(already_saved)
+            saved, blocked = process_frames(
                 frames=frames,
+                source=source,
                 source_tag="from_video",
-                tag_cache=tag_cache,
-                imported_names=set(),   # deduplicate within each video
+                out_dir=out_dir,
+                saved_names=already_saved,
                 dry_run=dry_run,
-                extra_tags=video_extra_tags,
-                nameless_dir=nameless_dir,
-                failed_dir=no_recipe_dir,
+                extra_tags=video_tags(video_path),
             )
-            total_imported += imported
-            total_skipped  += skipped
+            total_saved += saved
 
-            if imported > 0:
+            if saved > 0 or resumed:
                 dest = processed_dir
             elif blocked > 0:
                 dest = content_filter_dir
-            elif duplicate > 0:
-                dest = duplicate_dir
             else:
                 dest = no_recipe_dir
 
@@ -748,8 +521,10 @@ def main():
 
         move_file(video_path, dest)
 
-    log.info("=== Done: %d imported, %d skipped ===", total_imported, total_skipped)
-
+    log.info("=== Done: %d recipe(s) %s ===", total_saved, "found" if dry_run else "saved")
+    if total_saved and not dry_run:
+        log.info("Check the files in %s, then run: python3 %s '%s'",
+                 out_dir, Path(__file__).with_name("upload_recipes.py"), out_dir)
 
 
 if __name__ == "__main__":
