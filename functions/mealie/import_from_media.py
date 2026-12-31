@@ -7,7 +7,9 @@ recipe(s) from each one, and saves every recipe as an editable Markdown file wit
 the photo or video frame it came from. Nothing is sent to Mealie: check and edit the files,
 delete any you don't want, then upload them with upload_recipes.py.
 
-Handles multiple recipes per photo automatically.
+Handles multiple recipes per photo automatically. To join photos of one recipe over several
+pages, put them in a folder starting with "[link]", or name them lasagna-1.jpg, lasagna-2.jpg
+(see group_multi_page_images).
 
 Requirements:
     pip install requests python-dotenv
@@ -29,6 +31,7 @@ import os
 import re
 import shutil
 import sys
+import time
 import uuid
 import json
 import base64
@@ -60,6 +63,12 @@ SUPPORTED_EXTENSIONS       = SUPPORTED_IMAGE_EXTENSIONS | SUPPORTED_VIDEO_EXTENS
 
 # How often to extract a frame from video (seconds). Lower = more frames = slower + more API calls.
 VIDEO_FRAME_INTERVAL = float(os.environ.get("VIDEO_FRAME_INTERVAL", "2"))
+
+# Number of consecutive video frames sent to the vision API together in a sliding window,
+# so a recipe split across a page turn (e.g. ingredients on one frame, steps on the next)
+# gets merged instead of read as separate/incomplete recipes. 1 = old behaviour (one frame
+# per request). Higher = better at catching multi-page splits but more tokens per request.
+VIDEO_FRAME_WINDOW = int(os.environ.get("VIDEO_FRAME_WINDOW", "2"))
 
 # Videos longer than this (seconds) are split into chunks before processing.
 VIDEO_SPLIT_THRESHOLD = float(os.environ.get("VIDEO_SPLIT_THRESHOLD", "300"))  # 5 minutes
@@ -130,6 +139,111 @@ def split_video(video_path: Path, output_dir: Path, chunk_duration: float = 300.
     )
     log.info("  Split into %d chunk(s).", len(chunks))
     return chunks
+
+
+# Matches a trailing page-number suffix on a filename stem, e.g.:
+#   lasagna-1.jpg / lasagna-2.jpg
+#   lasagna_p1.jpg / lasagna_p2.jpg
+#   lasagna page2.jpg / lasagna pg 2.jpg
+PAGE_SUFFIX_RE = re.compile(r"^(?P<base>.+?)[-_ ]+(?:p(?:g|age)?)?[-_ ]*(?P<num>\d{1,2})$", re.IGNORECASE)
+
+# A folder is treated as "linked" (all images inside = one recipe) if EITHER:
+#   (a) its name starts with this prefix, e.g. "[link] pad thai", "[link]pad-thai", or
+#   (b) it contains a marker file whose name — ignoring extension — is one of these
+#       (case-insensitive), e.g. an empty file named "linked", "linked.txt", ".linked".
+LINK_FOLDER_PREFIX = "[link]"
+LINK_MARKER_NAMES = {"linked", ".linked"}
+
+
+def tag_name(name: str) -> str:
+    """Undo the stand-in characters Windows shares (SMB) use for ":" in file and folder names."""
+    return name.replace("\uf022", ":").replace("\uf03a", ":")
+
+
+def strip_link_prefix(name: str) -> str:
+    """Remove a leading '[link]' folder-name prefix (case-insensitive), if present."""
+    if name.strip().lower().startswith(LINK_FOLDER_PREFIX):
+        return name.strip()[len(LINK_FOLDER_PREFIX):].strip(" -_")
+    return name
+
+
+def is_linked_recipe_folder(folder: Path) -> bool:
+    """True if `folder` is marked (by name prefix or marker file) as one linked recipe."""
+    if folder.name.strip().lower().startswith(LINK_FOLDER_PREFIX):
+        return True
+    try:
+        return any(
+            child.is_file() and child.stem.lower() in LINK_MARKER_NAMES
+            for child in folder.iterdir()
+        )
+    except OSError:
+        return False
+
+
+def group_multi_page_images(files: list[Path]) -> list[list[Path]]:
+    """
+    Group image files that are linked pages of the same recipe.
+
+    Two ways to link photos together:
+
+    1. Folder prefix (recommended) — put all the photos for one recipe in their own
+       folder, and prefix the folder name with "[link]", e.g. "[link] pad thai" or
+       "[link]pad-thai". Every image directly inside is treated as one recipe, sent to
+       the vision API together, in filename order. The "[link]" prefix is stripped
+       before the folder name is applied as a tag. Alternatively, instead of renaming
+       the folder, you can drop an empty marker file named "linked" (or "linked.txt",
+       ".linked") inside it — same effect, useful if you don't want to rename folders.
+
+    2. Filename page-number suffix (fallback, no folder needed) — name photos with a
+       shared base and a trailing page number, e.g.:
+           lasagna-1.jpg, lasagna-2.jpg
+           carrot_cake_p1.jpg, carrot_cake_p2.jpg
+       Files in the same folder sharing a base name are grouped together.
+
+    Files that don't match either convention are processed as single standalone
+    images, same as before.
+    """
+    groups: list[list[Path]] = []
+    remaining: list[Path] = []
+
+    # ── 1. Folder-marker linking ────────────────────────────────────────────
+    linked_folder_cache: dict[Path, bool] = {}
+    folder_groups: dict[Path, list[Path]] = {}
+    for f in files:
+        folder = f.parent
+        if folder not in linked_folder_cache:
+            linked_folder_cache[folder] = is_linked_recipe_folder(folder)
+        if linked_folder_cache[folder]:
+            folder_groups.setdefault(folder, []).append(f)
+        else:
+            remaining.append(f)
+
+    for folder, imgs in folder_groups.items():
+        groups.append(sorted(imgs, key=lambda p: p.name))
+        log.info("  Linked folder '%s': %d page(s) → 1 recipe.", folder.name, len(imgs))
+
+    # ── 2. Filename page-number suffix (only for files not already grouped) ────
+    buckets: dict[tuple, list[tuple[int, Path]]] = {}
+    singles: list[Path] = []
+
+    for f in remaining:
+        m = PAGE_SUFFIX_RE.match(f.stem)
+        if not m:
+            singles.append(f)
+            continue
+        key = (f.parent, m.group("base").strip().lower())
+        buckets.setdefault(key, []).append((int(m.group("num")), f))
+
+    for items in buckets.values():
+        if len(items) < 2:
+            singles.append(items[0][1])
+            continue
+        items.sort(key=lambda t: t[0])
+        groups.append([p for _, p in items])
+
+    groups.extend([f] for f in singles)
+    groups.sort(key=lambda g: g[0].name)
+    return groups
 
 
 def image_hash(image_path: Path) -> str:
@@ -211,49 +325,94 @@ Rules:
 """
 
 
-def extract_recipes_from_image(image_path: Path) -> Optional[list[dict]]:
-    """Send image to Azure OpenAI and extract structured recipe data."""
+MULTI_PAGE_EXTRACT_PROMPT = """You are a recipe extraction assistant. You are shown several images,
+in order, which are consecutive pages/photos of the SAME recipe (e.g. a recipe that continues
+onto a second page, or a recipe card photographed front and back).
+
+Treat the images together as one continuous source: ingredients may start on one image and
+instructions may continue on another. Merge them into complete recipe(s) rather than returning
+partial recipes per image.
+
+There may occasionally be more than one recipe spanning the images (e.g. one recipe ends partway
+through an image and another begins) — if so, return each as a separate recipe object.
+
+For each recipe, return a JSON object. Return a JSON array (even if there is only one recipe).
+
+Each recipe object must have these fields:
+- "name": string — the recipe name
+- "ingredients": array of strings — each ingredient as a single string e.g. "2 cups flour"
+- "steps": array of strings — each instruction step as a plain string (no numbering)
+- "notes": string — any notes, tips, or variations (empty string if none)
+- "serves": number or null — number of servings if mentioned
+- "time_hours": number or null — total time in hours if mentioned (e.g. 0.5 for 30 minutes)
+- "tags": array of strings — suggested tags based on the recipe type e.g. ["Vegetarian", "Dessert"]
+
+Rules:
+- If text is partially obscured or cut off, extract what you can
+- If a field is not visible in any image, use null or empty array
+- Return ONLY the JSON array, no explanation, no markdown code fences
+- If you cannot identify any recipe at all across the images, return an empty array []
+"""
+
+
+def _image_url_block(image_path: Path) -> dict:
     content_type = mimetypes.guess_type(str(image_path))[0] or "image/jpeg"
     if content_type not in ("image/jpeg", "image/png", "image/gif", "image/webp"):
         content_type = "image/jpeg"
-
     with open(image_path, "rb") as f:
         image_data = base64.standard_b64encode(f.read()).decode("utf-8")
+    return {
+        "type": "image_url",
+        "image_url": {"url": f"data:{content_type};base64,{image_data}"},
+    }
+
+
+def extract_recipes_from_images(image_paths: list[Path]) -> Optional[list[dict]]:
+    """
+    Send one or more images to Azure OpenAI and extract structured recipe data.
+    When more than one image is given, they are treated as consecutive pages of the
+    same recipe(s) and sent together in a single request so the model can merge them.
+    """
+    prompt = EXTRACT_PROMPT if len(image_paths) == 1 else MULTI_PAGE_EXTRACT_PROMPT
+
+    content = [_image_url_block(p) for p in image_paths]
+    content.append({"type": "text", "text": prompt})
 
     payload = {
         "max_tokens": 4096,
-        "messages": [
-            {
-                "role": "user",
-                "content": [
-                    {
-                        "type": "image_url",
-                        "image_url": {
-                            "url": f"data:{content_type};base64,{image_data}",
-                        },
-                    },
-                    {
-                        "type": "text",
-                        "text": EXTRACT_PROMPT,
-                    },
-                ],
-            }
-        ],
+        "messages": [{"role": "user", "content": content}],
     }
 
     url = (
         f"{AZURE_OPENAI_ENDPOINT}/openai/deployments/{AZURE_OPENAI_DEPLOYMENT}"
         f"/chat/completions?api-version={AZURE_OPENAI_API_VERSION}"
     )
-    resp = requests.post(
-        url,
-        headers={
-            "api-key": AZURE_OPENAI_API_KEY,
-            "Content-Type": "application/json",
-        },
-        json=payload,
-        timeout=60,
-    )
+
+    max_attempts = 3
+    for attempt in range(1, max_attempts + 1):
+        try:
+            resp = requests.post(
+                url,
+                headers={
+                    "api-key": AZURE_OPENAI_API_KEY,
+                    "Content-Type": "application/json",
+                },
+                json=payload,
+                timeout=90,
+            )
+            break
+        except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as e:
+            if attempt < max_attempts:
+                wait = 10 * attempt
+                log.warning(
+                    "  Network error talking to Azure OpenAI (attempt %d/%d): %s — retrying in %ds",
+                    attempt, max_attempts, e, wait,
+                )
+                time.sleep(wait)
+            else:
+                log.error("  Network error talking to Azure OpenAI, giving up after %d attempts: %s",
+                           max_attempts, e)
+                raise
 
     if resp.status_code == 400:
         err = resp.json().get("error", {})
@@ -287,18 +446,40 @@ def extract_recipes_from_image(image_path: Path) -> Optional[list[dict]]:
 
 def process_frames(frames: list[Path], source: str, source_tag: str, out_dir: Path,
                    saved_names: set, dry_run: bool = False,
-                   extra_tags: list[str] | None = None) -> tuple[int, int]:
+                   extra_tags: list[str] | None = None,
+                   combine_frames: bool = False, window_size: int = 1) -> tuple[int, int, int]:
     """
     Extract the recipes from a list of image frames and save each one as a file in out_dir.
     saved_names holds the names already saved from this source, so a recipe that shows on
     several frames of a video is only saved once.
-    Returns (saved, blocked).
+
+    combine_frames sends every frame in one request (linked pages of one recipe).
+    window_size > 1 sends overlapping runs of frames instead, e.g. 2 sends [1,2], [2,3], [3,4],
+    so a recipe split over a page turn is read whole.
+
+    A batch that still has network errors after retrying is skipped and counted in errored, so
+    the caller can leave the source in place for the next run.
+    Returns (saved, blocked, errored).
     """
     total_saved   = 0
     total_blocked = 0
+    total_errored = 0
 
-    for frame in frames:
-        recipes = extract_recipes_from_image(frame)
+    if combine_frames:
+        batches = [frames]
+    elif window_size > 1 and len(frames) > 1:
+        step    = window_size - 1
+        batches = [frames[i:i + window_size] for i in range(0, len(frames) - 1, step)]
+    else:
+        batches = [[f] for f in frames]
+
+    for batch in batches:
+        try:
+            recipes = extract_recipes_from_images(batch)
+        except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as e:
+            log.error("  Giving up on %s after repeated network errors: %s", batch[0].name, e)
+            total_errored += 1
+            continue
         if recipes is None:
             total_blocked += 1
             continue
@@ -307,7 +488,7 @@ def process_frames(frames: list[Path], source: str, source_tag: str, out_dir: Pa
         if not recipes:
             continue
 
-        log.info("  Found %d recipe(s) in frame %s.", len(recipes), frame.name)
+        log.info("  Found %d recipe(s) in %s.", len(recipes), ", ".join(f.name for f in batch))
 
         for recipe in recipes:
             for field in ("tags", "ingredients", "steps"):
@@ -332,11 +513,11 @@ def process_frames(frames: list[Path], source: str, source_tag: str, out_dir: Pa
                 log.info("  [DRY RUN] '%s' — %d ingredients, %d steps, tags=%s",
                          name, len(recipe["ingredients"]), len(recipe["steps"]), recipe["tags"])
             else:
-                path = write_recipe(out_dir, recipe, source, frame)
+                path = write_recipe(out_dir, recipe, source, batch)
                 log.info("  ✓ Saved: %s", path.relative_to(out_dir))
             total_saved += 1
 
-    return total_saved, total_blocked
+    return total_saved, total_blocked, total_errored
 
 
 def main():
@@ -375,7 +556,7 @@ def main():
     def subfolder_tag(p: Path) -> str | None:
         """Return the immediate subfolder name if the file is not directly in photos_dir."""
         rel = p.relative_to(photos_dir)
-        return rel.parts[0] if len(rel.parts) > 1 else None
+        return tag_name(strip_link_prefix(rel.parts[0])) if len(rel.parts) > 1 else None
 
     def split_from(p: Path) -> str | None:
         """Return the original video's name if the file is a chunk made by split_video."""
@@ -394,7 +575,7 @@ def main():
         folder, original = subfolder_tag(p), split_from(p)
         if original and p.parent.parent == photos_dir:
             folder = None   # the folder is only there because the video was split
-        name = original or p.stem
+        name = tag_name(original or p.stem)
         tags = [folder, name if STANDARD_TAG.fullmatch(name) else None]
         return list(dict.fromkeys(t for t in tags if t))
 
@@ -459,28 +640,39 @@ def main():
     video_files = expanded_video_files
 
     # ── Process images ──────────────────────────────────────────────────────
-    for image_path in image_files:
-        log.info("─── Processing image: %s", image_path.name)
-        folder_tag = subfolder_tag(image_path)
-        source = image_path.relative_to(photos_dir).as_posix()
+    image_groups = group_multi_page_images(image_files)
+    for group in image_groups:
+        names = ", ".join(p.name for p in group)
+        log.info("─── Processing %s: %s", "linked pages" if len(group) > 1 else "image", names)
+        folder_tag = subfolder_tag(group[0])
+        # A linked folder is usually named after its recipe, so only book/family names are tags
+        if len(group) > 1 and folder_tag and not STANDARD_TAG.fullmatch(folder_tag):
+            folder_tag = None
+        source = group[0].relative_to(photos_dir).as_posix()
         already_saved = saved_by_source.get(source, set())
         resumed = bool(already_saved)
-        saved, blocked = process_frames(
-            frames=[image_path],
+        saved, blocked, errored = process_frames(
+            frames=group,
             source=source,
             source_tag="from_image",
             out_dir=out_dir,
             saved_names=already_saved,
             dry_run=dry_run,
             extra_tags=[folder_tag] if folder_tag else [],
+            combine_frames=len(group) > 1,
         )
         total_saved += saved
+        if errored > 0:
+            log.warning("  Leaving %s in place to retry next run (network error).", names)
+            continue
         if saved > 0 or resumed:
-            move_file(image_path, processed_dir)
+            dest = processed_dir
         elif blocked > 0:
-            move_file(image_path, content_filter_dir)
+            dest = content_filter_dir
         else:
-            move_file(image_path, no_recipe_dir)
+            dest = no_recipe_dir
+        for image_path in group:
+            move_file(image_path, dest)
 
     # ── Process videos ──────────────────────────────────────────────────────
     for video_path in video_files:
@@ -494,7 +686,7 @@ def main():
             source = video_path.relative_to(photos_dir).as_posix()
             already_saved = saved_by_source.get(source, set())
             resumed = bool(already_saved)
-            saved, blocked = process_frames(
+            saved, blocked, errored = process_frames(
                 frames=frames,
                 source=source,
                 source_tag="from_video",
@@ -502,8 +694,13 @@ def main():
                 saved_names=already_saved,
                 dry_run=dry_run,
                 extra_tags=video_tags(video_path),
+                window_size=VIDEO_FRAME_WINDOW,
             )
             total_saved += saved
+
+            if errored > 0 and saved == 0 and blocked == 0:
+                log.warning("  Leaving %s in place to retry next run (network error).", video_path.name)
+                continue
 
             if saved > 0 or resumed:
                 dest = processed_dir

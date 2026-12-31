@@ -55,8 +55,8 @@ def _show(value) -> str:
     return "" if value is None else _one_line(value)
 
 
-def write_recipe(out_dir: Path, recipe: dict, source: str, image: Path) -> Path:
-    """Write one recipe and a copy of the image it was read from. Returns the new file's path."""
+def write_recipe(out_dir: Path, recipe: dict, source: str, pages: list[Path]) -> Path:
+    """Write one recipe and copies of the images it was read from. Returns the new file's path."""
     # Recipes read from the same folder of photos stay together
     folder = out_dir / Path(source).parent
     images = folder / IMAGES_DIR
@@ -64,15 +64,19 @@ def write_recipe(out_dir: Path, recipe: dict, source: str, image: Path) -> Path:
 
     # Video frames are all called frame_000001.jpg, so include the source's name
     stem = Path(source).stem
-    image_name = slugify(stem if image.stem == stem else f"{stem}-{image.stem}") + image.suffix.lower()
-    shutil.copyfile(image, images / image_name)
+    pictures = []
+    for page in pages:
+        name = f"{stem}-{page.stem}" if page.stem.startswith("frame_") else page.stem
+        image_name = slugify(name) + page.suffix.lower()
+        shutil.copyfile(page, images / image_name)
+        pictures.append(f"![source]({IMAGES_DIR}/{image_name})")
 
     lines = [
         f"# {_one_line(recipe['name'])}", "",
         f"- Serves: {_show(recipe.get('serves'))}",
         f"- Time (hours): {_show(recipe.get('time_hours'))}",
         f"- Source: {source}", "",
-        f"![source]({IMAGES_DIR}/{image_name})", "",
+        *pictures, "",
         "## Tags",
         *(f"- {_one_line(t)}" for t in recipe.get("tags") or []), "",
         "## Ingredients",
